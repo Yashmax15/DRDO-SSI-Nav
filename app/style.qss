@@ -1,0 +1,127 @@
+QWidget {
+    background-color: #19191c;
+    color: #d8d8d8;
+    font-family: -apple-system, "Segoe UI", sans-serif;
+    font-size: 12px;
+}
+
+QMainWindow {
+    background-color: #19191c;
+}
+
+#section {
+    background-color: #19191c;
+    border: 1px solid #2e2f33;
+    border-radius: 6px;
+}
+
+#sectionTitle {
+    color: #9a9a9a;
+    font-weight: 600;
+    font-size: 11px;
+}
+
+#card {
+    background-color: #19191c;
+    border: 1px solid #2e2f33;
+    border-radius: 6px;
+}
+
+#cardTitle {
+    color: #9a9a9a;
+    font-size: 11px;
+}
+
+#cardValue {
+    font-size: 22px;
+    font-weight: 600;
+}
+
+#rowLabel {
+    color: #9a9a9a;
+    font-size: 12px;
+}
+
+#rowValue {
+    color: #e8e8e8;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+#mainDisplay {
+    background-color: #19191c;
+    border: 1px solid #2e2f33;
+    border-radius: 6px;
+}
+
+QLabel#fieldLabel {
+    color: #9a9a9a;
+    font-size: 11px;
+}
+
+QComboBox, QLineEdit {
+    background-color: #232327;
+    border: 1px solid #3a3a3f;
+    border-radius: 4px;
+    padding: 4px 6px;
+    color: #d8d8d8;
+}
+
+QComboBox::drop-down {
+    border: none;
+}
+
+QPushButton {
+    background-color: transparent;
+    border: 1px solid #3a3a3f;
+    border-radius: 4px;
+    color: #4a9de8;
+    padding: 6px 10px;
+}
+
+QPushButton:hover {
+    background-color: #232327;
+}
+
+QPushButton:pressed {
+    background-color: #2a2a2e;
+}
+
+QPushButton:disabled {
+    color: #5a5a5e;
+}
+
+QPlainTextEdit {
+    background-color: #101012;
+    border: 1px solid #2e2f33;
+    border-radius: 4px;
+    color: #c8c8c8;
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 11px;
+}
+
+QLabel#statusOk {
+    color: #3fae54;
+    font-size: 11px;
+}
+
+QLabel#statusError {
+    color: #c0392b;
+    font-size: 11px;
+}
+
+QLabel#statusIdle {
+    color: #9a9a9a;
+    font-size: 11px;
+}
+
+QScrollBar:vertical {
+    background: #19191c;
+    width: 10px;
+}
+
+QScrollBar::handle:vertical {
+    background: #3a3a3f;
+    border-radius: 5px;
+    min-height: 20px;
+}

@@ -1,0 +1,20 @@
+{
+  "sample_rate": 20000,
+  "source": "wifi-sync",
+  "saved_at": "2026-12-14T12:37:38",
+  "true_angle_deg": null,
+  "live_result": {
+    "gcc_azimuth_deg": 148.5346253731716,
+    "gcc_reliable_segments": 2,
+    "srp_azimuth_deg": 135.83141557884684,
+    "segments": 4,
+    "power_azimuth_deg": 51.24261958981689,
+    "power_strength_db": 7.295582956012077,
+    "fused_azimuth_deg": 116.49449608168969,
+    "gain_calibrated": false,
+    "warnings": [
+      "mic timing: left-right delay differs between buses (A +22us, B -53us) - a bus has its L/R slots shifted",
+      "mic timing: bus A vs B offset (front->rear -31, -47, -28, +278us, physical max 67us) - TDOA front/back unreliable, buses not synchronized"
+    ]
+  }
+}

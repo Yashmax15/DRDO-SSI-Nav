@@ -1,0 +1,19 @@
+{
+  "sample_rate": 20000,
+  "source": "wifi-sync",
+  "saved_at": "2026-12-12T18:07:15",
+  "true_angle_deg": null,
+  "live_result": {
+    "gcc_azimuth_deg": null,
+    "gcc_reliable_segments": 0,
+    "srp_azimuth_deg": 99.0,
+    "segments": 4,
+    "power_azimuth_deg": 57.176736874231054,
+    "power_strength_db": 13.572672209763743,
+    "fused_azimuth_deg": 96.00000000000001,
+    "gain_calibrated": false,
+    "warnings": [
+      "mic timing: FL>FR -109us, RL>RR -97us beyond the physical 72us - L/R slots out of step"
+    ]
+  }
+}
