@@ -30,11 +30,26 @@ import numpy as np
 from app.protocol import MIC_LABELS
 
 SPEED_OF_SOUND_M_S = 343.0
-MIC_WIDTH_M = 0.0215  # left-right spacing: FL-FR and RL-RR
-MIC_DEPTH_M = 0.02  # front-back spacing: FL-RL and FR-RR
+MIC_WIDTH_M = 0.04  # left-right spacing: FL-FR and RL-RR
+MIC_DEPTH_M = 0.04  # front-back spacing: FL-RL and FR-RR
 INTERP_FACTOR = 16  # upsampling factor for sub-sample TDOA resolution
 
+# PHAT gives every FFT bin the same weight, so bins that hold only mic noise
+# (no coherent sound) vote exactly as loudly as bins that hold the source.
+# Setting PHAT_BAND_HZ = (low, high) zeroes all bins outside that band before
+# the inverse FFT (still phase-only inside it). None = full band (the old
+# behaviour). The ~2 cm spacing also aliases above ~8 kHz, so the upper
+# bins can only add false peaks.
+PHAT_BAND_HZ: tuple[float, float] | None = (300.0, 3000.0)
+
 MIC_LABELS_BY_CHANNEL: dict[int, str] = dict(enumerate(MIC_LABELS))
+
+# Channels left OUT of every direction estimate (GCC-PHAT fit, SRP-PHAT scan,
+# power vector, doa.py). They are still captured, saved and plotted. RL (3) is
+# out because its measured delay (~+95us late vs FL, independent of source
+# direction, frequency-dependent) and level (4-16 dB low) show a fault at that
+# mic, not geometry. Set to frozenset() to use all four mics again.
+EXCLUDED_CHANNELS: frozenset[int] = frozenset({3})
 
 # Mic positions (metres) relative to the array centre, in the same
 # FL/FR/RL/RR channel order used everywhere else (app/protocol.py
@@ -63,6 +78,7 @@ class PairResult:
     correlation: np.ndarray
     confidence: float  # peak height / curve's std-dev - see RELIABLE_CONFIDENCE_THRESHOLD
     reliable: bool
+    excluded: bool = False  # still computed/plotted, but not used in the direction fit
 
 
 @dataclass
@@ -107,8 +123,8 @@ def gcc_phat(
     Returns (tau_seconds, correlation, max_shift, confidence). Positive
     tau means `sig` arrived later than `ref` (i.e. sig lags ref).
     `correlation` is indexed by lag from -max_shift to +max_shift
-    (interpolated samples). `confidence` is the peak-to-background ratio
-    from a separate, wider window - see CONFIDENCE_WINDOW_SECONDS.
+    (interpolated samples). `confidence` is the picked peak's height over the
+    spread of a wider window - see CONFIDENCE_WINDOW_SECONDS.
 
     Only the correlation's POSITIVE peak is searched - a real coherent
     pair shows constructive phase alignment (a positive hump) at its true
@@ -123,6 +139,9 @@ def gcc_phat(
     magnitude = np.abs(cross)
     magnitude[magnitude == 0] = 1e-15
     cross /= magnitude  # phase transform: keep only phase information
+    if PHAT_BAND_HZ is not None and PHAT_BAND_HZ[0] < min(PHAT_BAND_HZ[1], 0.45 * fs):
+        freqs = np.fft.rfftfreq(n, 1.0 / fs)
+        cross[(freqs < PHAT_BAND_HZ[0]) | (freqs > min(PHAT_BAND_HZ[1], 0.45 * fs))] = 0.0
 
     cc_full = np.fft.irfft(cross, n=interp * n)
     full_max_shift = interp * n // 2
@@ -130,14 +149,15 @@ def gcc_phat(
     confidence_shift = min(int(interp * fs * CONFIDENCE_WINDOW_SECONDS), full_max_shift)
     confidence_window = np.concatenate((cc_full[-confidence_shift:], cc_full[: confidence_shift + 1]))
     background_std = float(np.std(confidence_window))
-    confidence = float(np.max(confidence_window)) / background_std if background_std > 0 else 0.0
-
     max_shift = full_max_shift
     if max_tau is not None:
         max_shift = min(int(interp * fs * max_tau), full_max_shift)
     cc = np.concatenate((cc_full[-max_shift:], cc_full[: max_shift + 1]))
     shift = int(np.argmax(cc)) - max_shift
     tau = shift / float(interp * fs)
+    # Score the peak that was actually picked, not the tallest one anywhere in
+    # the wider window (an echo there must not vouch for this delay).
+    confidence = float(cc[shift + max_shift]) / background_std if background_std > 0 else 0.0
     return tau, cc, max_shift, confidence
 
 
@@ -179,7 +199,8 @@ def analyze(
         # pinned at the window edge) means the two channels are not sampled
         # in step - an I2S timing error, not geometry.
         physical = abs(tau) <= pair_distance / SPEED_OF_SOUND_M_S * PHYSICAL_TAU_MARGIN
-        reliable = confidence >= RELIABLE_CONFIDENCE_THRESHOLD and physical
+        excluded = channel in EXCLUDED_CHANNELS
+        reliable = confidence >= RELIABLE_CONFIDENCE_THRESHOLD and physical and not excluded
 
         pairs.append(
             PairResult(
@@ -189,6 +210,7 @@ def analyze(
                 correlation=cc,
                 confidence=confidence,
                 reliable=reliable,
+                excluded=excluded,
             )
         )
 
@@ -200,9 +222,10 @@ def analyze(
     # everything available rather than refusing to answer outright -
     # the resulting azimuth just isn't trustworthy in that case (callers
     # should check reliable_pair_count).
-    fit_pairs = [pair for pair in pairs if pair.reliable]
+    candidates = [pair for pair in pairs if not pair.excluded]
+    fit_pairs = [pair for pair in candidates if pair.reliable]
     if len(fit_pairs) < 2:
-        fit_pairs = pairs
+        fit_pairs = candidates
 
     position_deltas = [np.array(MIC_POSITIONS_M[pair.channel]) - ref_pos for pair in fit_pairs]
     scaled_taus = [-pair.tau_seconds * SPEED_OF_SOUND_M_S for pair in fit_pairs]
@@ -220,6 +243,28 @@ def analyze(
     azimuth_deg = wrap_360(float(np.degrees(np.arctan2(direction[0], direction[1]))))
 
     return GccPhatResult(azimuth_deg=azimuth_deg, reference_channel=reference_channel, pairs=pairs)
+
+
+def analyze_all_pairs(
+    channels: dict[int, np.ndarray], sample_rate: float, interp: int = INTERP_FACTOR
+) -> list[tuple[int, PairResult]]:
+    """GCC-PHAT for EVERY mic pair (a, b), a < b, as (a, PairResult(channel=b)):
+    tau > 0 means b hears it after a. For plotting/diagnosis only - the direction
+    fit in analyze() still uses just the pairs against the reference mic. A pair
+    touching a mic in EXCLUDED_CHANNELS is flagged `excluded` (and never reliable)."""
+    out: list[tuple[int, PairResult]] = []
+    ids = sorted(channels)
+    for idx, a in enumerate(ids):
+        for b in ids[idx + 1 :]:
+            distance = float(np.linalg.norm(np.array(MIC_POSITIONS_M[b]) - np.array(MIC_POSITIONS_M[a])))
+            max_tau = distance / SPEED_OF_SOUND_M_S * 1.5
+            tau, cc, max_shift, confidence = gcc_phat(channels[b], channels[a], sample_rate, max_tau=max_tau, interp=interp)
+            lags = np.arange(-max_shift, max_shift + 1) / (interp * sample_rate)
+            physical = abs(tau) <= distance / SPEED_OF_SOUND_M_S * PHYSICAL_TAU_MARGIN
+            excluded = a in EXCLUDED_CHANNELS or b in EXCLUDED_CHANNELS
+            reliable = confidence >= RELIABLE_CONFIDENCE_THRESHOLD and physical and not excluded
+            out.append((a, PairResult(b, tau, lags, cc, confidence, reliable, excluded)))
+    return out
 
 
 def estimate_azimuth_deg(channels: dict[int, np.ndarray], sample_rate: float, reference_channel: int = 0) -> float:

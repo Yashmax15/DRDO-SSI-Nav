@@ -46,7 +46,7 @@ from pathlib import Path
 
 import numpy as np
 
-from app.gcc_phat import MIC_POSITIONS_M, wrap_360
+from app.gcc_phat import EXCLUDED_CHANNELS, MIC_POSITIONS_M, wrap_360
 from app.srp_phat import SrpPhatResult
 
 GAIN_CAL_FILENAME = "mic_gain_cal.json"
@@ -149,7 +149,8 @@ def preprocess(arrays: dict[int, np.ndarray], sample_rate: float) -> dict[int, n
 def relative_levels_db(filtered: dict[int, np.ndarray]) -> dict[int, float]:
     """Mean-square level of each mic in dB, relative to the 4-mic mean (step 4)."""
     levels = {ch: 10.0 * np.log10(float(np.mean(a**2)) + 1e-12) for ch, a in filtered.items()}
-    mean = float(np.mean(list(levels.values())))
+    # Reference level = mean of the mics that are USED (EXCLUDED_CHANNELS are still reported).
+    mean = float(np.mean([db for ch, db in levels.items() if ch not in EXCLUDED_CHANNELS]))
     return {ch: db - mean for ch, db in levels.items()}
 
 
@@ -160,18 +161,22 @@ def analyze(
     raw_rel = relative_levels_db(filtered)
     if gain_cal_db:
         corrected = {ch: db - gain_cal_db.get(ch, 0.0) for ch, db in raw_rel.items()}
-        mean = float(np.mean(list(corrected.values())))
+        mean = float(np.mean([db for ch, db in corrected.items() if ch not in EXCLUDED_CHANNELS]))
         level = {ch: db - mean for ch, db in corrected.items()}
     else:
         level = dict(raw_rel)
 
     right = front = 0.0
     for ch, db in level.items():
+        if ch in EXCLUDED_CHANNELS:
+            continue
         bearing = np.radians(MIC_BEARINGS_DEG[ch])
         right += db * np.sin(bearing)
         front += db * np.cos(bearing)
 
-    clipped = [ch for ch, a in raw.items() if np.mean(np.abs(a) >= CLIP_LEVEL) > CLIP_FRACTION_MAX]
+    clipped = [
+        ch for ch, a in raw.items() if ch not in EXCLUDED_CHANNELS and np.mean(np.abs(a) >= CLIP_LEVEL) > CLIP_FRACTION_MAX
+    ]
     return PowerDoaResult(
         raw_level_db=raw_rel,
         level_db=level,
@@ -212,7 +217,10 @@ def fuse(srp: SrpPhatResult, power: PowerDoaResult) -> FusionResult:
     srp_norm = _unit_range(srp.power)
     power_norm = _unit_range(power.curve(angles))
     weight = 0.0
-    if power.usable:
+    # With a mic excluded and no gain calibration, the remaining mics' sensitivity
+    # differences (several dB) are larger than the direction cue, so the power
+    # vector would only bias the result: ignore it until mic_gain_cal.json exists.
+    if power.usable and (power.calibrated or not EXCLUDED_CHANNELS):
         weight = POWER_FUSION_WEIGHT * min(1.0, power.strength_db / POWER_FULL_STRENGTH_DB)
     fused = srp_norm + weight * power_norm
     return FusionResult(

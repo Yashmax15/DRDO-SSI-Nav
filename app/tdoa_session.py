@@ -10,6 +10,7 @@ angle", so the accuracy numbers you measure are the numbers the app shows.
 from __future__ import annotations
 
 import csv
+import itertools
 import json
 import wave
 from dataclasses import dataclass, field
@@ -18,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from app.gcc_phat import GccPhatResult, circular_mean_deg
+from app.gcc_phat import EXCLUDED_CHANNELS, GccPhatResult, circular_mean_deg
 from app.gcc_phat import analyze_segments as gcc_analyze_segments
 from app import power_doa
 from app.power_doa import FusionResult, PowerDoaResult
@@ -116,6 +117,25 @@ def check_timing(arrays: dict[int, np.ndarray], sample_rate: int) -> list[str]:
         t, *_ = gcc_phat(sig[b], sig[a], sample_rate, max_tau=400e-6)
         return t * 1e6
 
+    used = [ch for ch in range(4) if ch not in EXCLUDED_CHANNELS]
+    if len(used) < 4:
+        # With a mic excluded the four-pair bus-offset test is impossible (a bus
+        # offset is indistinguishable from a front/back delay), so only check
+        # that every remaining pair's delay is one sound could physically make.
+        from app.gcc_phat import MIC_POSITIONS_M
+
+        bad = []
+        for a, b in itertools.combinations(used, 2):
+            dist = float(np.linalg.norm(np.array(MIC_POSITIONS_M[b]) - np.array(MIC_POSITIONS_M[a])))
+            limit = dist / SPEED_OF_SOUND_M_S * 1e6 * PHYSICAL_TAU_MARGIN
+            t = tau_us(a, b)
+            if abs(t) > limit:
+                bad.append(f"{MIC_LABELS[a]}>{MIC_LABELS[b]} {t:+.0f}us (limit {limit:.0f}us)")
+        if bad:
+            excl = ",".join(MIC_LABELS[c] for c in sorted(EXCLUDED_CHANNELS))
+            return [f"mic timing ({excl} excluded): {'; '.join(bad)} - delay not physically possible (noise or sampling)"]
+        return []
+
     width_us = MIC_WIDTH_M / SPEED_OF_SOUND_M_S * 1e6 * PHYSICAL_TAU_MARGIN
     depth_us = MIC_DEPTH_M / SPEED_OF_SOUND_M_S * 1e6 * PHYSICAL_TAU_MARGIN
     lr_a, lr_b = tau_us(_FL, _FR), tau_us(_RL, _RR)
@@ -133,10 +153,17 @@ def check_timing(arrays: dict[int, np.ndarray], sample_rate: int) -> list[str]:
         )
     spread = float(np.max(front_rear) - np.min(front_rear))
     worst = float(max(front_rear, key=abs))
-    if abs(worst) > depth_us or spread > 2 * TIMING_TOL_US:
+    values = ", ".join(f"{v:+.0f}" for v in front_rear)
+    if spread > 2 * TIMING_TOL_US:
+        # A bus offset shifts all four alike, so disagreement is bad estimates.
         warnings.append(
-            f"mic timing: bus A vs B offset (front->rear {', '.join(f'{v:+.0f}' for v in front_rear)}us, "
-            f"physical max {depth_us:.0f}us) - TDOA front/back unreliable, buses not synchronized"
+            f"mic timing: cross-bus delays disagree (front->rear {values}us) - "
+            "TDOA unreliable, cannot judge bus sync"
+        )
+    elif abs(worst) > depth_us:
+        warnings.append(
+            f"mic timing: consistent cross-bus offset (front->rear {values}us, "
+            f"physical max {depth_us:.0f}us) - check bus sync"
         )
     return warnings
 

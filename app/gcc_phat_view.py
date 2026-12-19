@@ -7,14 +7,21 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PyQt6.QtWidgets import QDialog, QLabel, QVBoxLayout
 
-from app.gcc_phat import GccPhatResult, MIC_LABELS_BY_CHANNEL, PairResult, circular_mean_deg
+from app.gcc_phat import (
+    EXCLUDED_CHANNELS,
+    GccPhatResult,
+    MIC_LABELS_BY_CHANNEL,
+    PairResult,
+    analyze_all_pairs,
+    circular_mean_deg,
+)
 from app.power_doa import MIC_BEARINGS_DEG, FusionResult, PowerDoaResult
 from app.srp_phat import SrpPhatResult
 
 if TYPE_CHECKING:
     from app.tdoa_session import TdoaSummary
 
-_WAVEFORM_PREVIEW_SECONDS = 0.05  # just enough to sanity-check signal presence/sync by eye
+_WAVEFORM_MAX_BINS = 4000  # min/max envelope bins per mic: keeps a 4 s capture fast to draw
 
 
 def build_figure(
@@ -35,22 +42,33 @@ def build_figure(
     scan) - other segments' curves aren't shown here, just their
     summaries below."""
     has_power = summary is not None and bool(summary.power_segments)
-    figure = Figure(figsize=(14, 9.8 if has_power else 6.5))
-    grid = figure.add_gridspec(3 if has_power else 2, 4, height_ratios=[1, 1.1, 1.2] if has_power else [1, 1.2])
+    # Rows: waveform + polar plots / six pair correlations (2 rows x 3, SRP scan
+    # tall on the right) / optional power + fusion row.
+    figure = Figure(figsize=(14, 12.8 if has_power else 9.5))
+    grid = figure.add_gridspec(
+        4 if has_power else 3, 4, height_ratios=[1, 1.05, 1.05, 1.2] if has_power else [1, 1.05, 1.05]
+    )
 
-    _plot_waveforms(figure.add_subplot(grid[0, :2]), waveforms, sample_rate)
+    # Samples per analysis segment (also used for the pair plots below).
+    n_common = min(len(w) for w in waveforms.values())
+    seg_samples = int(summary.segment_seconds * sample_rate) if summary is not None else n_common // len(results)
+    seg_samples = max(1, min(seg_samples, n_common))
+
+    _plot_waveforms(figure.add_subplot(grid[0, :2]), waveforms, sample_rate, seg_samples)
     _plot_gcc_azimuths(figure.add_subplot(grid[0, 2], projection="polar"), results)
     _plot_srp_azimuths(figure.add_subplot(grid[0, 3], projection="polar"), srp_results)
 
-    first = results[0]
-    for i, pair in enumerate(first.pairs):
-        _plot_correlation(figure.add_subplot(grid[1, i]), pair, first.reference_channel, segment_index=1)
-    _plot_srp_power(figure.add_subplot(grid[1, 3]), srp_results[0], segment_index=1)
+    # All six pairs for segment 1 (the per-pair curves in `results` only cover the
+    # three pairs against the reference mic, which is an arbitrary choice).
+    seg1 = {ch: w[:seg_samples] for ch, w in waveforms.items()}
+    for i, (ref_channel, pair) in enumerate(analyze_all_pairs(seg1, sample_rate)):
+        _plot_correlation(figure.add_subplot(grid[1 + i // 3, i % 3]), pair, ref_channel, segment_index=1)
+    _plot_srp_power(figure.add_subplot(grid[1:3, 3]), srp_results[0], segment_index=1)
 
     if has_power:
-        _plot_power_polar(figure.add_subplot(grid[2, 0], projection="polar"), summary)
-        _plot_mic_levels(figure.add_subplot(grid[2, 1]), summary.power_segments, summary.gain_calibrated)
-        _plot_fusion(figure.add_subplot(grid[2, 2:]), summary.fusion_segments, summary)
+        _plot_power_polar(figure.add_subplot(grid[3, 0], projection="polar"), summary)
+        _plot_mic_levels(figure.add_subplot(grid[3, 1]), summary.power_segments, summary.gain_calibrated)
+        _plot_fusion(figure.add_subplot(grid[3, 2:]), summary.fusion_segments, summary)
 
     gcc_reliable = [r.azimuth_deg for r in results if r.reliable_pair_count >= 2]
     gcc_summary = (
@@ -69,16 +87,44 @@ def build_figure(
     return figure
 
 
-def _plot_waveforms(ax, waveforms: dict[int, np.ndarray], sample_rate: float) -> None:
-    preview_samples = max(1, int(_WAVEFORM_PREVIEW_SECONDS * sample_rate))
-    for channel in sorted(waveforms):
-        signal = waveforms[channel][:preview_samples]
-        t_ms = np.arange(len(signal)) / sample_rate * 1000
-        ax.plot(t_ms, signal, label=MIC_LABELS_BY_CHANNEL.get(channel, str(channel)), linewidth=1)
-    ax.set_title(f"Waveform preview (first {_WAVEFORM_PREVIEW_SECONDS * 1000:.0f}ms)")
-    ax.set_xlabel("Time (ms)")
-    ax.set_ylabel("Amplitude")
-    ax.legend(loc="upper right", fontsize=8)
+def _plot_waveforms(ax, waveforms: dict[int, np.ndarray], sample_rate: float, segment_samples: int | None = None) -> None:
+    """Full capture, all mics, DC removed and stacked in lanes (same amplitude
+    scale for every mic, so a quiet mic looks quiet). Dotted lines mark the
+    analysis segment boundaries."""
+    channels = sorted(waveforms)
+    data = {ch: np.asarray(waveforms[ch], dtype=float) for ch in channels}
+    data = {ch: a - np.mean(a) for ch, a in data.items()}
+    peak = max(float(np.percentile(np.abs(a), 99.5)) for a in data.values()) or 1.0
+    lane = 2.4 * peak
+    n = min(len(a) for a in data.values())
+    total_s = n / sample_rate
+    bins = min(_WAVEFORM_MAX_BINS, n)
+    edges = np.linspace(0, n, bins + 1).astype(int)
+    for lane_index, ch in enumerate(channels):
+        offset = -lane_index * lane
+        a = data[ch][:n]
+        if n > 2 * bins:  # min/max envelope per bin: draws every peak without 700k points
+            lo = np.array([a[s:e].min() for s, e in zip(edges[:-1], edges[1:])])
+            hi = np.array([a[s:e].max() for s, e in zip(edges[:-1], edges[1:])])
+            t = np.repeat((edges[:-1] + edges[1:]) / 2.0 / sample_rate, 2)
+            y = np.column_stack((lo, hi)).ravel()
+        else:
+            t, y = np.arange(n) / sample_rate, a
+        ax.plot(t, y + offset, linewidth=0.6, color=f"C{lane_index}")
+        ax.axhline(offset, color="#bbbbbb", linewidth=0.4, zorder=0)
+    if segment_samples and segment_samples < n:
+        for k in range(1, n // segment_samples + 1):
+            if k * segment_samples < n:
+                ax.axvline(k * segment_samples / sample_rate, color="#888888", linestyle=":", linewidth=0.8)
+    ax.set_yticks(
+        [-i * lane for i in range(len(channels))],
+        [MIC_LABELS_BY_CHANNEL.get(ch, str(ch)) + (" (excl.)" if ch in EXCLUDED_CHANNELS else "") for ch in channels],
+    )
+    ax.set_xlim(0, total_s)
+    ax.set_ylim(-(len(channels) - 1) * lane - lane / 2, lane / 2)
+    ax.set_title(f"Full waveform, all mics ({total_s:.1f} s, dotted = segment boundaries)")
+    ax.set_xlabel("Time (s)")
+    ax.tick_params(labelsize=8)
 
 
 def _plot_gcc_azimuths(ax, results: list[GccPhatResult]) -> None:
@@ -134,17 +180,25 @@ def _plot_srp_azimuths(ax, results: list[SrpPhatResult]) -> None:
 
 def _plot_correlation(ax, pair: PairResult, reference_channel: int, segment_index: int) -> None:
     lags_us = pair.lags_seconds * 1e6
-    line_color = "#1f77b4" if pair.reliable else "#c0392b"
+    excluded_mics = [
+        MIC_LABELS_BY_CHANNEL.get(c, str(c)) for c in (pair.channel, reference_channel) if c in EXCLUDED_CHANNELS
+    ]
+    line_color = "#1f77b4" if pair.reliable else ("#777777" if excluded_mics else "#c0392b")
     ax.plot(lags_us, pair.correlation, linewidth=1, color=line_color)
     tau_us = pair.tau_seconds * 1e6
     ax.axvline(tau_us, color="#c0392b", linestyle="--", linewidth=1)
-    if not pair.reliable:
+    if excluded_mics:
+        ax.set_facecolor("#ececec")  # grey backdrop: not used in any direction estimate
+    elif not pair.reliable:
         ax.set_facecolor("#fdecea")  # light red backdrop: no real peak found, don't trust this delay
     channel_label = MIC_LABELS_BY_CHANNEL.get(pair.channel, str(pair.channel))
     ref_label = MIC_LABELS_BY_CHANNEL.get(reference_channel, str(reference_channel))
-    confidence_note = "" if pair.reliable else " — LOW CONFIDENCE"
+    if excluded_mics:
+        confidence_note = f" — EXCLUDED ({', '.join(excluded_mics)})"
+    else:
+        confidence_note = "" if pair.reliable else " — LOW CONFIDENCE"
     ax.set_title(
-        f"GCC-PHAT {channel_label} vs {ref_label} (seg {segment_index}): {tau_us:.1f}µs{confidence_note}", fontsize=9
+        f"GCC-PHAT {channel_label} vs {ref_label} (seg {segment_index})\n{tau_us:.1f}µs{confidence_note}", fontsize=9
     )
     ax.set_xlabel("Lag (µs)", fontsize=8)
     ax.tick_params(labelsize=7)
@@ -153,9 +207,10 @@ def _plot_correlation(ax, pair: PairResult, reference_channel: int, segment_inde
 def _plot_srp_power(ax, result: SrpPhatResult, segment_index: int) -> None:
     ax.plot(result.angles_deg, result.power, linewidth=1, color="#8a5fc0")
     ax.axvline(result.azimuth_deg, color="#e07b00", linestyle="--", linewidth=1)
+    excluded = ", ".join(MIC_LABELS_BY_CHANNEL.get(c, str(c)) for c in sorted(EXCLUDED_CHANNELS))
     ax.set_title(
         f"SRP-PHAT scan (seg {segment_index}): peak {result.azimuth_deg:.1f}° "
-        f"(dominance {result.dominance:.1f})",
+        f"(dominance {result.dominance:.1f})" + (f"\n{excluded} excluded" if excluded else ""),
         fontsize=9,
     )
     ax.set_xlabel("Candidate azimuth (°)", fontsize=8)
@@ -182,7 +237,8 @@ def _plot_power_polar(ax, summary: TdoaSummary) -> None:
         r = 0.5 + 0.5 * db / span
         theta = np.radians(MIC_BEARINGS_DEG[ch])
         ax.plot([theta, theta], [0, r], color=_POWER_COLOR, linewidth=5, alpha=0.35, solid_capstyle="butt")
-        ax.annotate(f"{MIC_LABELS_BY_CHANNEL.get(ch, ch)}\n{db:+.1f}dB", (theta, min(r + 0.1, 0.98)),
+        excl = " (excl.)" if ch in EXCLUDED_CHANNELS else ""
+        ax.annotate(f"{MIC_LABELS_BY_CHANNEL.get(ch, ch)}{excl}\n{db:+.1f}dB", (theta, min(r + 0.1, 0.98)),
                     fontsize=7, ha="center", color=_POWER_COLOR)
     ring = np.linspace(0, 2 * np.pi, 120)
     ax.plot(ring, np.full_like(ring, 0.5), color="#999999", linewidth=0.6, linestyle=":")
@@ -214,8 +270,11 @@ def _plot_mic_levels(ax, segments: list[PowerDoaResult], calibrated: bool) -> No
     ax.bar(x - 0.2, raw, width=0.4, color="#bbbbbb", label="raw")
     ax.bar(x + 0.2, cal, width=0.4, color=_POWER_COLOR, label="calibrated" if calibrated else "used (no calibration)")
     ax.axhline(0, color="#666666", linewidth=0.8)
-    ax.set_xticks(x, [MIC_LABELS_BY_CHANNEL.get(ch, str(ch)) for ch in channels])
-    ax.set_ylabel("dB vs 4-mic mean", fontsize=8)
+    ax.set_xticks(
+        x,
+        [MIC_LABELS_BY_CHANNEL.get(ch, str(ch)) + ("\n(excluded)" if ch in EXCLUDED_CHANNELS else "") for ch in channels],
+    )
+    ax.set_ylabel("dB vs mean of used mics" if EXCLUDED_CHANNELS else "dB vs 4-mic mean", fontsize=8)
     clipped = sorted({ch for p in segments for ch in p.clipped_channels})
     note = "" if not clipped else "  CLIPPED: " + ",".join(MIC_LABELS_BY_CHANNEL.get(c, str(c)) for c in clipped)
     ax.set_title(("Mic levels" if calibrated else "Mic levels - UNCALIBRATED") + note, fontsize=9,
@@ -283,6 +342,7 @@ class GccPhatDialog(QDialog):
         segment_seconds: float,
         parent=None,
         summary: TdoaSummary | None = None,
+        save_path=None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("GCC-PHAT / SRP-PHAT / Power Analysis")
@@ -290,6 +350,12 @@ class GccPhatDialog(QDialog):
 
         figure = build_figure(waveforms, results, srp_results, sample_rate, summary)
         canvas = FigureCanvasQTAgg(figure)
+        if save_path is not None:
+            # Saved before the dialog resizes the canvas, so the file keeps the figure's own size.
+            try:
+                figure.savefig(save_path, dpi=120)
+            except Exception as e:
+                print(f"Could not save analysis plot to {save_path}: {e}")
 
         summary_label = QLabel(_format_segment_summary(results, srp_results, segment_seconds, summary))
         summary_label.setStyleSheet("font-family: monospace;")

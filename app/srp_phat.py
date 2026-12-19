@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from app.gcc_phat import INTERP_FACTOR, MIC_POSITIONS_M, SPEED_OF_SOUND_M_S, gcc_phat, wrap_360
+from app.gcc_phat import EXCLUDED_CHANNELS, INTERP_FACTOR, MIC_POSITIONS_M, SPEED_OF_SOUND_M_S, gcc_phat, wrap_360
 
 ANGLE_STEP_DEG = 1.0
 
@@ -69,8 +69,9 @@ def analyze(
     # in app.gcc_phat.analyze() for TDOA peak-picking) would clip the
     # curve before we could look up a steering delay near another pair's
     # larger physical limit.
-    positions = {ch: np.array(MIC_POSITIONS_M[ch]) for ch in channels}
-    ids = sorted(channels)
+    # Mics in EXCLUDED_CHANNELS (app.gcc_phat) take no part in the scan.
+    ids = sorted(ch for ch in channels if ch not in EXCLUDED_CHANNELS)
+    positions = {ch: np.array(MIC_POSITIONS_M[ch]) for ch in ids}
     if all_pairs:
         pair_ids = [(i, j) for a_idx, i in enumerate(ids) for j in ids[a_idx + 1 :]]
     else:

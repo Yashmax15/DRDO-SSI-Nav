@@ -485,7 +485,8 @@ class Console(QMainWindow):
             text += f"\n(rate sweep failed: {e})"
         self.tdoa.setText(text)
         self.last_bearing = self.L.doa_to_world_bearing(summary.srp_azimuth_deg, self.L.state.theta)
-        self.dialog = GccPhatDialog(arrays, gcc, srp, rate, summary.segment_seconds, parent=self, summary=summary)
+        self.dialog = GccPhatDialog(arrays, gcc, srp, rate, summary.segment_seconds, parent=self, summary=summary,
+                                    save_path=out / "analysis.png")
         self.dialog.show()
 
     # ------------------------------------------------------------- keyboard

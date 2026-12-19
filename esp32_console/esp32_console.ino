@@ -968,7 +968,7 @@ void setup() {
   // 921600 instead of 115200: USBRECORD transfers ~40KB/channel over this
   // same Serial connection, and 115200 baud would take ~3.5s/channel for
   // that alone. If you have a Serial Monitor open, set it to 921600 too.
-  Serial.begin(115200);
+  Serial.begin(921600);
   // On the S3's native USB port, anything printed before the Serial Monitor
   // attaches is lost - wait up to 3s for it so the boot/Wi-Fi log is visible.
   unsigned long serialWaitStart = millis();
